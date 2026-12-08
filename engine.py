@@ -25,10 +25,15 @@ descendant of the same patterns.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional
+
+from pydantic import BaseModel, Field
 
 from agenticx.agents import ReActAgent, ToolCallEvent
 from agenticx.llms.base import BaseLLMProvider
@@ -36,6 +41,45 @@ from agenticx.llms.response import LLMResponse, LLMChoice, TokenUsage
 from agenticx.tools.base import BaseTool
 
 import mzt_common
+
+_CURRENT_ITEM: contextvars.ContextVar[Any] = contextvars.ContextVar("mzt_current_item", default=None)
+_USAGE_SINK: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar("mzt_usage_sink", default=None)
+_DEFAULT_USAGE_SINK: Optional[List[Dict[str, Any]]] = None
+_DEFAULT_USAGE_STATE: Dict[str, Any] = {}
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Extract the final valid JSON object from model output (fail-closed)."""
+    if not text:
+        return None
+    for match in reversed(list(_JSON_FENCE_RE.finditer(text))):
+        try:
+            obj = json.loads(match.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    decoder = json.JSONDecoder()
+    candidates: List[Dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                candidates.append(obj)
+            pos = max(idx + 1, end)
+        except Exception:
+            pos = idx + 1
+    if not candidates:
+        return None
+    for cand in reversed(candidates):
+        if "verdict" in cand or "claim_count" in cand or "meeting_count" in cand:
+            return cand
+    return candidates[-1]
 
 
 def _lazy_pypdf():
@@ -46,6 +90,12 @@ def _lazy_pypdf():
 
 # ─────────────────────────── Retrieve tool ───────────────────────────
 
+class SearchTextArgs(BaseModel):
+    keyword: str = Field(..., description="要在文档正文中精确检索的关键词")
+    window: int = Field(default=150, description="命中位置向后截取的字符窗口长度")
+    max_hits: int = Field(default=3, description="最多返回的命中片段数量")
+
+
 class SearchTextTool(BaseTool):
     """Keyword search over a document body; returns hit count and
     context snippets with positions (used as evidence citations)."""
@@ -54,6 +104,7 @@ class SearchTextTool(BaseTool):
         super().__init__(
             name="search_text",
             description="在年报全文中搜索关键词，返回命中次数和带位置的上下文片段。查证据必须先用这个工具。",
+            args_schema=SearchTextArgs,
         )
         self._text = text
 
@@ -78,6 +129,10 @@ class SearchTextTool(BaseTool):
 # decomposer.py). These tools hold the verdict authority; the model must
 # adopt the tool's returned verdict.
 
+class NumericRangeArgs(BaseModel):
+    value: float = Field(..., description="从年报原文中提取出的数值")
+
+
 class NumericRangeTool(BaseTool):
     """数值/次数/金额是否落在范围内（可加奇偶约束）。"""
 
@@ -98,6 +153,7 @@ class NumericRangeTool(BaseTool):
                 f"确定性规则工具（数值范围）：输入从年报提取的数值，代码判定是否满足"
                 f"{self._desc_cn}。结论以此工具返回为准，禁止自行心算。"
             ),
+            args_schema=NumericRangeArgs,
         )
 
     def _run(self, value: float) -> str:
@@ -120,6 +176,11 @@ class NumericRangeTool(BaseTool):
         )
 
 
+class DateDeadlineArgs(BaseModel):
+    report_date: str = Field(..., description="从年报中提取的报告/报送日期，格式 YYYY-MM-DD")
+    report_year: int = Field(..., description="该年报所属的报告年度，例如 2024")
+
+
 class DateDeadlineTool(BaseTool):
     """日期是否晚于截止日（截止日 = 报告年度 + year_offset 年的 month 月 day 日）。"""
 
@@ -135,6 +196,7 @@ class DateDeadlineTool(BaseTool):
                 f"确定性规则工具（日期时限）：输入从年报提取的日期(YYYY-MM-DD)与报告年度，"
                 f"代码判定是否在{self._deadline_cn}。结论以此工具返回为准，禁止自行心算。"
             ),
+            args_schema=DateDeadlineArgs,
         )
 
     def _run(self, report_date: str, report_year: int) -> str:
@@ -155,6 +217,10 @@ class DateDeadlineTool(BaseTool):
 _MISSING_WORDS = {"", "无", "没有", "暂无", "none", "null", "n/a", "/", "-", "未提供", "未填写"}
 
 
+class FieldPresenceArgs(BaseModel):
+    field_value: str = Field(..., description="从年报提取的字段原文；若报告中未找到或为空请传「无」")
+
+
 class FieldPresenceTool(BaseTool):
     """关键字段/文号/签章是否存在；缺失时按 missing_verdict 判定。"""
 
@@ -169,6 +235,7 @@ class FieldPresenceTool(BaseTool):
                 f"{self._required_desc}是否存在；缺失则判「{self._missing_verdict}」。"
                 "结论以此工具返回为准。"
             ),
+            args_schema=FieldPresenceArgs,
         )
 
     def _run(self, field_value: str) -> str:
@@ -181,6 +248,72 @@ class FieldPresenceTool(BaseTool):
              "engine": "template.field_presence"},
             ensure_ascii=False,
         )
+
+
+class ListFilesArgs(BaseModel):
+    pattern: str = Field(default="", description="按路径子串过滤文件；留空列出全部文件")
+
+
+class ListFilesTool(BaseTool):
+    """列出材料包内的文件清单，支持关键词过滤。"""
+
+    def __init__(self, file_index: List[Dict[str, Any]]) -> None:
+        super().__init__(
+            name="list_files",
+            description="列出材料包中的文件（可按关键词过滤）。跨文件核验前必须先用它定位证据文件。",
+            args_schema=ListFilesArgs,
+        )
+        self._file_index = file_index
+
+    def _run(self, pattern: str = "") -> str:
+        hits = [f for f in self._file_index if pattern in f["path"]] if pattern else self._file_index
+        return json.dumps({"total": len(hits), "files": hits[:40]}, ensure_ascii=False)
+
+
+class ReadPdfTextArgs(BaseModel):
+    path: str = Field(..., description="材料包内的 PDF 相对路径（由 list_files 返回）")
+    keyword: str = Field(default="", description="可选检索关键词；非空时返回带页码的命中片段")
+    window: int = Field(default=300, description="关键词命中后向后截取的字符窗口长度")
+    max_chars: int = Field(default=4000, description="未指定关键词时最多返回的字符数")
+
+
+class ReadPdfTextTool(BaseTool):
+    """读取材料包内指定 PDF 的文本层并支持带页码关键词定位。"""
+
+    def __init__(self, org_dir: Path) -> None:
+        super().__init__(
+            name="read_pdf_text",
+            description="读取 PDF 文本内容（带页码定位）。适用于年报主文件等电子版 PDF；纯扫描件无文本层，返回空时请改走视觉核验流程。",
+            args_schema=ReadPdfTextArgs,
+        )
+        self._org_dir = org_dir
+
+    def _run(self, path: str, keyword: str = "", window: int = 300, max_chars: int = 4000) -> str:
+        try:
+            reader = _lazy_pypdf()(str(mzt_common.contained_path(self._org_dir, path)))
+            pages = [
+                f"--- 第{i+1}页 ---\n" + (pg.extract_text() or "").replace("\x00", "")
+                for i, pg in enumerate(reader.pages)
+            ]
+            text = "\n".join(pages)
+        except Exception as exc:
+            return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+        if not text.strip():
+            return json.dumps({"chars": 0, "note": "该 PDF 无文本层（纯扫描件），需要视觉核验"}, ensure_ascii=False)
+        if keyword:
+            frags, start = [], 0
+            while len(frags) < 5:
+                i = text.find(keyword, start)
+                if i < 0:
+                    break
+                page_no = text.rfind("--- 第", 0, i)
+                page_tag = text[page_no:page_no + 10].split("---")[1] if page_no >= 0 else "?"
+                frags.append(f"[第{page_tag}页 位置≈{i}] …{text[max(0,i-60):i+window]}…".replace("\n", " "))
+                start = i + len(keyword)
+            body = "\n".join(frags) if frags else f"未找到关键词 {keyword}"
+        else:
+            body = text[:max_chars]
+        return json.dumps({"chars": len(text), "content": body}, ensure_ascii=False)
 
 
 _TEMPLATE_TOOLS = {
@@ -211,37 +344,158 @@ def validate_item(output: str, events: List[Any],
         )
         if not called:
             problems.append(f"未调用规则工具 {tool_name}，结论拦截")
-    parsed = None
-    try:
-        m = output[output.find("{") : output.rfind("}") + 1]
-        parsed = json.loads(m)
-        if not parsed.get("evidence"):
-            problems.append("结论缺证据引用")
-    except Exception:
+    parsed = _extract_json_object(output)
+    if parsed is None:
         problems.append("输出不是合法 JSON")
+    elif not parsed.get("evidence"):
+        problems.append("结论缺证据引用")
     return {"blocked": bool(problems), "problems": problems, "parsed": parsed}
 
 
 # ─────────────────────── Providers (per-stage config) ───────────────────────
 
-def build_provider(stage: str = "main", timeout: int = 120) -> BaseLLMProvider:
+class OpenAICompatProvider(BaseLLMProvider):
+    """Direct OpenAI-compatible async provider for cloud gateways and local servers."""
+
+    api_key: str = "local"
+    base_url: str = ""
+    timeout: float = 180.0
+    max_retries: int = 3
+    extra_body: Optional[Dict[str, Any]] = None
+    default_max_tokens: Optional[int] = None
+
+    async def ainvoke(self, prompt, tools=None, **kwargs) -> LLMResponse:
+        import httpx
+        from openai import AsyncOpenAI
+
+        messages = prompt if isinstance(prompt, list) else [{"role": "user", "content": str(prompt)}]
+        req: Dict[str, Any] = {"model": self.model, "messages": messages}
+        if tools:
+            req["tools"] = tools
+        max_tokens = kwargs.pop("max_tokens", self.default_max_tokens)
+        if max_tokens is not None:
+            req["max_tokens"] = max_tokens
+        if "temperature" in kwargs and kwargs["temperature"] is not None:
+            req["temperature"] = kwargs["temperature"]
+        elif mzt_common.is_local_base_url(self.base_url):
+            req["temperature"] = 0.0
+        merged_extra: Dict[str, Any] = {}
+        if self.extra_body:
+            merged_extra.update(self.extra_body)
+        if isinstance(kwargs.get("extra_body"), dict):
+            merged_extra.update(kwargs["extra_body"])
+        if merged_extra:
+            req["extra_body"] = merged_extra
+
+        is_local = mzt_common.is_local_base_url(self.base_url)
+        http_client = (
+            httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(),
+                headers={"Connection": "close"},
+                timeout=self.timeout,
+            )
+            if is_local
+            else None
+        )
+        try:
+            client_kwargs: Dict[str, Any] = {
+                "api_key": self.api_key,
+                "base_url": self.base_url,
+                "timeout": self.timeout,
+                "max_retries": self.max_retries,
+            }
+            if http_client is not None:
+                client_kwargs["http_client"] = http_client
+            client = AsyncOpenAI(**client_kwargs)
+            resp = await client.chat.completions.create(**req)
+        finally:
+            if http_client is not None:
+                await http_client.aclose()
+
+        msg = resp.choices[0].message
+        tool_calls = None
+        if msg.tool_calls:
+            tool_calls = [
+                {
+                    "id": tc.id,
+                    "type": getattr(tc, "type", "function") or "function",
+                    "function": {
+                        "name": tc.function.name,
+                        "arguments": tc.function.arguments or "{}",
+                    },
+                }
+                for tc in msg.tool_calls
+            ]
+        u = resp.usage
+        pt = int(getattr(u, "prompt_tokens", 0) or 0) if u else 0
+        ct = int(getattr(u, "completion_tokens", 0) or 0) if u else 0
+        details = getattr(u, "prompt_tokens_details", None) if u else None
+        cached = int(
+            (details.get("cached_tokens", 0) if isinstance(details, dict) else getattr(details, "cached_tokens", 0))
+            or 0
+        ) if details else 0
+
+        sink = _USAGE_SINK.get()
+        if sink is None:
+            sink = _DEFAULT_USAGE_SINK
+        if sink is not None:
+            item_id = _CURRENT_ITEM.get()
+            if item_id is None:
+                item_id = _DEFAULT_USAGE_STATE.get("current_item")
+            sink.append({
+                "item_id": item_id,
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "cached_tokens": cached,
+            })
+
+        content = msg.content or ""
+        return LLMResponse(
+            id=getattr(resp, "id", "openai-compat") or "openai-compat",
+            model_name=getattr(resp, "model", self.model) or self.model,
+            created=int(getattr(resp, "created", 0) or 0),
+            content=content,
+            tool_calls=tool_calls,
+            choices=[LLMChoice(index=0, content=content)],
+            token_usage=TokenUsage(
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                total_tokens=pt + ct,
+                cached_tokens=cached,
+            ),
+        )
+
+    def invoke(self, prompt, **kwargs): raise NotImplementedError
+    def stream(self, prompt, **kwargs): raise NotImplementedError
+    async def astream(self, prompt, **kwargs): raise NotImplementedError
+
+
+def build_provider(stage: str = "main", timeout: int = 180) -> BaseLLMProvider:
     cfg = mzt_common.resolve_stage(stage)
-    api_key = cfg["key"]
+    if not cfg["base_url"] or not cfg["model"]:
+        raise SystemExit("Configure MZT_LLM_BASE_URL and MZT_LLM_MODEL (or local settings).")
+    is_local = mzt_common.is_local_base_url(cfg["base_url"])
+    api_key = cfg["key"] or ("local" if is_local else None)
     if not api_key:
         raise SystemExit(
             "缺少 LLM key。运行一次配置向导即可：\n"
             "  python3 setup_key.py\n"
             "（或在控制台设置页填写；环境变量 MZT_LLM_KEY 亦可）"
         )
-    if not cfg["base_url"] or not cfg["model"]:
-        raise SystemExit("Configure MZT_LLM_BASE_URL and MZT_LLM_MODEL (or local settings).")
-    from agenticx.llms.litellm_provider import LiteLLMProvider
-    return LiteLLMProvider(
-        model=f"openai/{cfg['model']}",
+
+    extra_body: Optional[Dict[str, Any]] = None
+    if cfg["thinking"] is not None:
+        extra_body = {"chat_template_kwargs": {"enable_thinking": cfg["thinking"]}}
+    default_max_tokens = cfg["max_tokens"] if cfg["max_tokens"] is not None else (3072 if is_local else None)
+
+    return OpenAICompatProvider(
+        model=cfg["model"],
         api_key=api_key,
         base_url=cfg["base_url"],
-        timeout=timeout,
-        drop_params=True,
+        timeout=float(timeout),
+        max_retries=3,
+        extra_body=extra_body,
+        default_max_tokens=default_max_tokens,
     )
 
 
@@ -289,26 +543,10 @@ def build_mock_provider(script: List[Dict]) -> BaseLLMProvider:
 # ─────────────────────── Usage collection ───────────────────────
 
 def patch_usage_collection(usage_log: List[Dict], state: Dict) -> None:
-    """Class-level patch of LiteLLMProvider.ainvoke to record token usage."""
-    from agenticx.llms.litellm_provider import LiteLLMProvider
-
-    if getattr(LiteLLMProvider, "_usage_patched", False):
-        return
-    _orig = LiteLLMProvider.ainvoke
-
-    async def patched(self, prompt, **kw):
-        resp = await _orig(self, prompt, **kw)
-        u = resp.token_usage
-        usage_log.append({
-            "item_id": state.get("current_item"),
-            "prompt_tokens": u.prompt_tokens if u else 0,
-            "completion_tokens": u.completion_tokens if u else 0,
-            "cached_tokens": u.cached_tokens if u else 0,
-        })
-        return resp
-
-    LiteLLMProvider.ainvoke = patched  # type: ignore[method-assign]
-    LiteLLMProvider._usage_patched = True  # type: ignore[attr-defined]
+    """Register the active usage sink for OpenAICompatProvider calls."""
+    global _DEFAULT_USAGE_SINK, _DEFAULT_USAGE_STATE
+    _DEFAULT_USAGE_SINK = usage_log
+    _DEFAULT_USAGE_STATE = state
 
 
 def usage_totals(usage_log: List[Dict], item_id: Any) -> Dict[str, int]:
@@ -404,7 +642,8 @@ def check_evidence_count(claim_count: int, evidence_count: int, min_evidence: in
 
 
 async def run_cross_file(rule: Dict, org_dir: Path, expect_verdict: str = "",
-                         usage_log: Optional[List[Dict]] = None) -> Dict:
+                         usage_log: Optional[List[Dict]] = None,
+                         provider: Optional[BaseLLMProvider] = None) -> Dict:
     """Claim (text agent) -> vision counting (scanned attachment) -> code rule."""
     import base64
 
@@ -422,49 +661,6 @@ async def run_cross_file(rule: Dict, org_dir: Path, expect_verdict: str = "",
         for f in sorted(org_dir.rglob("*")) if f.is_file() and f.resolve().is_relative_to(org_dir.resolve())
     ]
 
-    class ListFilesTool(BaseTool):
-        def __init__(self) -> None:
-            super().__init__(
-                name="list_files",
-                description="列出材料包中的文件（可按关键词过滤）。跨文件核验前必须先用它定位证据文件。",
-            )
-
-        def _run(self, pattern: str = "") -> str:
-            hits = [f for f in file_index if pattern in f["path"]] if pattern else file_index
-            return json.dumps({"total": len(hits), "files": hits[:40]}, ensure_ascii=False)
-
-    class ReadPdfTextTool(BaseTool):
-        def __init__(self) -> None:
-            super().__init__(
-                name="read_pdf_text",
-                description="读取 PDF 文本内容（带页码定位）。适用于年报主文件等电子版 PDF；纯扫描件无文本层，返回空时请改走视觉核验流程。",
-            )
-
-        def _run(self, path: str, keyword: str = "", window: int = 300, max_chars: int = 4000) -> str:
-            try:
-                reader = _lazy_pypdf()(str(mzt_common.contained_path(org_dir, path)))
-                pages = [f"--- 第{i+1}页 ---\n" + (pg.extract_text() or "")
-                         for i, pg in enumerate(reader.pages)]
-                text = "\n".join(pages)
-            except Exception as exc:
-                return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
-            if not text.strip():
-                return json.dumps({"chars": 0, "note": "该 PDF 无文本层（纯扫描件），需要视觉核验"}, ensure_ascii=False)
-            if keyword:
-                frags, start = [], 0
-                while len(frags) < 5:
-                    i = text.find(keyword, start)
-                    if i < 0:
-                        break
-                    page_no = text.rfind("--- 第", 0, i)
-                    page_tag = text[page_no:page_no + 10].split("---")[1] if page_no >= 0 else "?"
-                    frags.append(f"[第{page_tag}页 位置≈{i}] …{text[max(0,i-60):i+window]}…".replace("\n", " "))
-                    start = i + len(keyword)
-                body = "\n".join(frags) if frags else f"未找到关键词 {keyword}"
-            else:
-                body = text[:max_chars]
-            return json.dumps({"chars": len(text), "content": body}, ensure_ascii=False)
-
     system = (
         f"你是年报跨文件审核执行器，材料包共 {len(file_index)} 个文件。\n"
         f"任务：核验「{rule['name']}」。法规依据：{rule.get('regulation', '待补充')}。\n"
@@ -477,20 +673,17 @@ async def run_cross_file(rule: Dict, org_dir: Path, expect_verdict: str = "",
         f'{{"claim_count": 申报的次数, "claim_evidence": "申报值出处(页码/原文)", '
         f'"attachment_path": "附件相对路径", "attachment_note": "附件类型说明"}}'
     )
-    provider = build_provider("main", timeout=180)
+    provider = provider if provider is not None else build_provider("main", timeout=180)
     agent = ReActAgent(
         llm=provider,
-        tools=[ListFilesTool(), ReadPdfTextTool()],
+        tools=[ListFilesTool(file_index), ReadPdfTextTool(org_dir)],
         system_prompt=system,
-        max_iterations=10,
-        model_name=mzt_common.resolve_stage("main")["model"],
+        max_iterations=12,
+        model_name=provider.model,
     )
     a_result = await agent.arun(f"开始核验「{rule['name']}」：先读主年报找申报值，再定位附件，按 JSON 输出。")
     a_out = str(a_result.output)
-    try:
-        a = json.loads(a_out[a_out.find("{"): a_out.rfind("}") + 1])
-    except Exception:
-        a = {"raw": a_out}
+    a = _extract_json_object(a_out) or {"raw": a_out}
 
     claim = int(a.get("claim_count", 0) or 0)
     attachment = a.get("attachment_path", "")
@@ -508,15 +701,31 @@ async def run_cross_file(rule: Dict, org_dir: Path, expect_verdict: str = "",
     images = []
     for page in doc:
         pix = page.get_pixmap(dpi=110)
-        images.append("data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode())
+        images.append(
+            "data:image/jpeg;base64,"
+            + base64.b64encode(pix.tobytes("jpeg", jpg_quality=80)).decode()
+        )
     doc.close()
 
     from openai import OpenAI
 
     vcfg = mzt_common.resolve_stage("vision")
-    if not vcfg["key"]:
+    if not vcfg["base_url"] or not vcfg["model"]:
+        raise SystemExit("Configure MZT_VISION_BASE_URL / MZT_VISION_MODEL (or global settings).")
+    v_is_local = mzt_common.is_local_base_url(vcfg["base_url"])
+    v_key = vcfg["key"] or ("local" if v_is_local else None)
+    if not v_key:
         raise SystemExit("缺少 LLM key（视觉核验阶段）")
-    client = OpenAI(api_key=vcfg["key"], base_url=vcfg["base_url"], timeout=180)
+    client_kwargs: Dict[str, Any] = {
+        "api_key": v_key,
+        "base_url": vcfg["base_url"],
+        "timeout": 240,
+    }
+    if v_is_local:
+        import httpx
+
+        client_kwargs["http_client"] = httpx.Client(transport=httpx.HTTPTransport())
+    client = OpenAI(**client_kwargs)
     content: List[Dict[str, Any]] = [{
         "type": "text",
         "text": (
@@ -528,22 +737,22 @@ async def run_cross_file(rule: Dict, org_dir: Path, expect_verdict: str = "",
     }]
     for img in images:
         content.append({"type": "image_url", "image_url": {"url": img}})
-    v_resp = client.chat.completions.create(
-        model=vcfg["model"],
-        messages=[{"role": "user", "content": content}],
-        max_tokens=600,
-    )
+    v_req: Dict[str, Any] = {
+        "model": vcfg["model"],
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": vcfg["max_tokens"] or 1024,
+    }
+    if vcfg["thinking"] is not None:
+        v_req["extra_body"] = {"chat_template_kwargs": {"enable_thinking": vcfg["thinking"]}}
+    v_resp = client.chat.completions.create(**v_req)
     v_raw = v_resp.choices[0].message.content or ""
     v_usage = v_resp.usage
-    try:
-        vision_output = json.loads(v_raw[v_raw.find("{"): v_raw.rfind("}") + 1])
-    except Exception:
-        vision_output = {"raw": v_raw}
+    vision_output = _extract_json_object(v_raw) or {"raw": v_raw}
     if usage_log is not None:
         usage_log.append({
             "item_id": rule["id"],
-            "prompt_tokens": v_usage.prompt_tokens,
-            "completion_tokens": v_usage.completion_tokens,
+            "prompt_tokens": v_usage.prompt_tokens if v_usage else 0,
+            "completion_tokens": v_usage.completion_tokens if v_usage else 0,
             "cached_tokens": 0,
         })
 
@@ -604,7 +813,8 @@ def _blocked_result(rule: Dict, problem: str) -> Dict[str, Any]:
 # ─────────────────────── Audit stream (SSE-ready) ───────────────────────
 
 async def audit_stream(rules: List[Dict], workspace: Dict,
-                       mock: bool = False) -> AsyncGenerator[Dict, None]:
+                       mock: bool = False,
+                       concurrency: Optional[int] = None) -> AsyncGenerator[Dict, None]:
     """Yield events: start -> item_result* -> done. Designed for SSE."""
     usage_log: List[Dict] = []
     state: Dict = {"current_item": None}
@@ -631,10 +841,15 @@ async def audit_stream(rules: List[Dict], workspace: Dict,
         yield {"event": "done", "summary": _summary(results)}
         return
 
-    if not mock:
-        patch_usage_collection(usage_log, state)
+    patch_usage_collection(usage_log, state)
+    workers = max(1, int(concurrency)) if concurrency is not None else mzt_common.resolve_concurrency(1)
+    cached_text: Optional[str] = None
+    if any(r.get("type") != "cross_file" for r in rules):
+        cached_text = workspace_text(workspace)
 
-    for rule in rules:
+    async def _run_one(rule: Dict) -> Dict:
+        sink_token = _USAGE_SINK.set(usage_log)
+        token = _CURRENT_ITEM.set(rule["id"])
         state["current_item"] = rule["id"]
         expect = rule.get("expect_verdict", "")
         try:
@@ -645,18 +860,44 @@ async def audit_stream(rules: List[Dict], workspace: Dict,
                     result = await run_cross_file(rule, Path(workspace["org_dir"]),
                                                   expect, usage_log)
             else:
-                text = workspace_text(workspace)
-                if not text:
+                if not cached_text:
                     result = _blocked_result(rule, "主年报 PDF 未找到或无法提取文本")
                 else:
-                    result = await run_react_item(rule, text, expect)
+                    result = await run_react_item(rule, cached_text, expect)
             result["usage"] = usage_totals(usage_log, rule["id"])
         except SystemExit as exc:
             result = _blocked_result(rule, f"配置缺失：{exc}")
+            result["usage"] = usage_totals(usage_log, rule["id"])
         except Exception as exc:  # noqa: BLE001 — report, never crash the stream
             result = _blocked_result(rule, f"执行异常：{type(exc).__name__}: {exc}")
-        results.append(result)
-        yield {"event": "item_result", **result}
+            result["usage"] = usage_totals(usage_log, rule["id"])
+        finally:
+            _CURRENT_ITEM.reset(token)
+            _USAGE_SINK.reset(sink_token)
+        return result
+
+    if workers <= 1 or len(rules) <= 1:
+        for rule in rules:
+            result = await _run_one(rule)
+            results.append(result)
+            yield {"event": "item_result", **result}
+    else:
+        sem = asyncio.Semaphore(workers)
+        queue: asyncio.Queue[Dict] = asyncio.Queue()
+
+        async def _worker(rule: Dict) -> None:
+            async with sem:
+                res = await _run_one(rule)
+                await queue.put(res)
+
+        tasks = [asyncio.create_task(_worker(rule)) for rule in rules]
+        try:
+            for _ in range(len(rules)):
+                result = await queue.get()
+                results.append(result)
+                yield {"event": "item_result", **result}
+        finally:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     yield {"event": "done", "summary": _summary(results)}
 

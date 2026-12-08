@@ -13,10 +13,12 @@ def main() -> None:
     if url.scheme not in ("https", "http") or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise SystemExit("Use an HTTP(S) endpoint without embedded credentials or query parameters.")
     model = input("Model ID: ").strip()
-    key = getpass.getpass("API key (hidden): ").strip()
-    if not model or not key:
-        raise SystemExit("Model ID and key are required.")
-    mzt_common.write_private(mzt_common.config_path(".mzt_demo_key"), key)
+    is_local = mzt_common.is_local_base_url(base_url)
+    prompt = "API key (optional for local server, hidden): " if is_local else "API key (hidden): "
+    key = getpass.getpass(prompt).strip()
+    if not model or (not key and not is_local):
+        raise SystemExit("Model ID and key are required (key optional for local servers).")
+    mzt_common.write_private(mzt_common.config_path(".mzt_demo_key"), key or "local")
     mzt_common.write_private(mzt_common.config_path(".mzt_demo_profile.json"),
                              json.dumps({"base_url": base_url, "model": model}, indent=2))
     print("Saved local settings with mode 600. Credentials are never printed.")

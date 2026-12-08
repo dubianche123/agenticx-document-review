@@ -14,10 +14,12 @@ Client material never lives in this repository: scripts read from
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_BASE_URL = ""
@@ -74,12 +76,62 @@ def resolve_endpoint() -> tuple[str, str]:
     return str(base_url).strip(), str(model).strip()
 
 
-def resolve_stage(stage: str) -> Dict[str, Optional[str]]:
+def is_local_base_url(base_url: str) -> bool:
+    """Return True for loopback, LAN, or private/Tailscale local servers."""
+    url = str(base_url or "").strip()
+    if not url:
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        cgnat = ipaddress.ip_network("100.64.0.0/10")
+        return addr.is_loopback or addr.is_private or addr.is_link_local or (addr.version == 4 and addr in cgnat)
+    except ValueError:
+        return False
+
+
+def _parse_optional_bool(value: Any) -> Optional[bool]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    return None
+
+
+def _parse_optional_positive_int(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = int(str(value).strip())
+        return parsed if parsed > 0 else None
+    except ValueError:
+        return None
+
+
+def resolve_concurrency(default: int = 1) -> int:
+    """Concurrent item worker count (MZT_CONCURRENCY, >= 1)."""
+    parsed = _parse_optional_positive_int(os.environ.get("MZT_CONCURRENCY"))
+    return parsed if parsed is not None else max(1, int(default))
+
+
+def resolve_stage(stage: str) -> Dict[str, Any]:
     """Per-stage config for decompose / main / vision.
 
-    Precedence per field: MZT_<STAGE>_BASE_URL / _MODEL / _KEY env var
-    > profile.stages.<stage> > global profile > defaults. A stage that
-    overrides model/base_url but not key inherits the global key.
+    Precedence per field: MZT_<STAGE>_BASE_URL / _MODEL / _KEY / _THINKING /
+    _MAX_TOKENS env var > profile.stages.<stage> > global profile > defaults.
+    A stage that overrides model/base_url but not key inherits the global key.
     """
     profile = load_profile()
     stages = profile.get("stages") or {}
@@ -92,8 +144,28 @@ def resolve_stage(stage: str) -> Dict[str, Optional[str]]:
              or os.environ.get("MZT_LLM_MODEL")
              or profile.get("model") or DEFAULT_MODEL)
     key = (os.environ.get(prefix + "KEY") or cfg.get("key") or read_key())
-    return {"base_url": str(base_url).strip(), "model": str(model).strip(),
-            "key": (key.strip() if isinstance(key, str) else key)}
+    thinking = _parse_optional_bool(
+        os.environ.get(prefix + "THINKING")
+        if os.environ.get(prefix + "THINKING") is not None
+        else (cfg.get("thinking")
+              if cfg.get("thinking") is not None
+              else (os.environ.get("MZT_LLM_THINKING")
+                    if os.environ.get("MZT_LLM_THINKING") is not None
+                    else profile.get("thinking")))
+    )
+    max_tokens = _parse_optional_positive_int(
+        os.environ.get(prefix + "MAX_TOKENS")
+        or cfg.get("max_tokens")
+        or os.environ.get("MZT_LLM_MAX_TOKENS")
+        or profile.get("max_tokens")
+    )
+    return {
+        "base_url": str(base_url).strip(),
+        "model": str(model).strip(),
+        "key": (key.strip() if isinstance(key, str) else key),
+        "thinking": thinking,
+        "max_tokens": max_tokens,
+    }
 
 
 def data_dir() -> Path:
@@ -113,11 +185,15 @@ def material_root() -> Path:
 
 
 def pdf_text(path: Path) -> str:
-    """Extract all text from a PDF via pypdf (demo-grade layer-1 parser)."""
+    """Extract all text from a PDF via pypdf (demo-grade layer-1 parser).
+
+    Strips embedded NUL bytes (\x00) occasionally emitted by PDF font tables so
+    downstream JSON serialization and local HTTP servers remain clean.
+    """
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
-    return "\n".join((p.extract_text() or "") for p in reader.pages)
+    return "\n".join((p.extract_text() or "").replace("\x00", "") for p in reader.pages)
 
 
 def contained_path(root: Path, relative: str) -> Path:

@@ -142,6 +142,77 @@ runpy.run_path(script, run_name="__main__")
                                     cwd=ROOT, text=True, capture_output=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
+    def test_all_tools_expose_non_empty_openai_schema(self):
+        tools_expected = [
+            (engine.SearchTextTool('abc'), {'keyword', 'window', 'max_hits'}, ['keyword']),
+            (engine.NumericRangeTool({'id': 'r1', 'params': {'min': 1}}), {'value'}, ['value']),
+            (engine.DateDeadlineTool({'id': 'r2', 'params': {}}), {'report_date', 'report_year'}, ['report_date', 'report_year']),
+            (engine.FieldPresenceTool({'id': 'r3', 'params': {}}), {'field_value'}, ['field_value']),
+            (engine.ListFilesTool([{'path': 'a.pdf', 'size_kb': 1}]), {'pattern'}, []),
+            (engine.ReadPdfTextTool(self.root), {'path', 'keyword', 'window', 'max_chars'}, ['path']),
+        ]
+        for tool, expected_props, expected_req in tools_expected:
+            schema = tool.to_openai_schema()
+            params = schema['function']['parameters']
+            self.assertEqual(set(params['properties'].keys()), expected_props, tool.name)
+            self.assertEqual(params['required'], expected_req, tool.name)
+
+    def test_local_endpoint_stage_config_and_key_policy(self):
+        for local_url in ('http://127.0.0.1:8088/v1', 'http://localhost:8088/v1', 'http://192.168.1.5:8080/v1', 'http://100.96.152.22:8088/v1'):
+            self.assertTrue(mzt_common.is_local_base_url(local_url), local_url)
+        for remote_url in ('https://api.example.com/v1', 'https://dashscope.aliyuncs.com/compatible-mode/v1', ''):
+            self.assertFalse(mzt_common.is_local_base_url(remote_url), remote_url)
+
+        with patch.dict(os.environ, {
+            'MZT_LLM_BASE_URL': 'http://127.0.0.1:8088/v1',
+            'MZT_LLM_MODEL': 'local-model',
+            'MZT_LLM_THINKING': 'on',
+            'MZT_DECOMPOSE_THINKING': 'off',
+            'MZT_LLM_MAX_TOKENS': '4096',
+            'MZT_CONCURRENCY': '4',
+        }):
+            self.assertEqual(mzt_common.resolve_stage('main')['thinking'], True)
+            self.assertEqual(mzt_common.resolve_stage('decompose')['thinking'], False)
+            self.assertEqual(mzt_common.resolve_stage('main')['max_tokens'], 4096)
+            self.assertEqual(mzt_common.resolve_concurrency(), 4)
+            provider = engine.build_provider('main')
+            self.assertEqual(provider.api_key, 'local')
+            self.assertEqual(provider.extra_body, {'chat_template_kwargs': {'enable_thinking': True}})
+            self.assertEqual(provider.default_max_tokens, 4096)
+
+        with patch.dict(os.environ, {
+            'MZT_LLM_BASE_URL': 'https://provider.example/v1',
+            'MZT_LLM_MODEL': 'cloud-model',
+        }):
+            with self.assertRaises(SystemExit):
+                engine.build_provider('main')
+
+    def test_pdf_text_strips_nul_bytes(self):
+        class _Page:
+            def extract_text(self):
+                return '第一页\x00内容'
+
+        class _Reader:
+            def __init__(self, _path):
+                self.pages = [_Page()]
+
+        with patch('pypdf.PdfReader', _Reader):
+            self.assertEqual(mzt_common.pdf_text(self.root / 'fake.pdf'), '第一页内容')
+
+    def test_extract_json_object_and_concurrent_audit_stream(self):
+        fenced = '分析说明 {非JSON} 如下：\n```json\n{"item_id":"r1","verdict":"合格","evidence":"位置≈1","reason":"ok"}\n```'
+        parsed = engine._extract_json_object(fenced)
+        self.assertEqual(parsed['verdict'], '合格')
+        self.assertIsNone(engine._extract_json_object('plain text without json'))
+
+        replay = scripts()
+        with patch.object(engine, 'workspace_text', return_value=REPORT_TEXT), \
+             patch.object(engine, 'build_provider', side_effect=lambda *a, **kw: engine.build_mock_provider(replay[engine._CURRENT_ITEM.get()])):
+            events = asyncio.run(self.collect(engine.audit_stream(RULES, {'kind': 'pdf', 'name': 'synth'}, mock=False, concurrency=2)))
+        items = [e for e in events if e['event'] == 'item_result']
+        self.assertEqual(len(items), len(RULES))
+        self.assertTrue(all(not i['blocked'] and i['match_expectation'] for i in items))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -9,7 +9,7 @@ import asyncio
 import json
 
 import mzt_common
-from engine import build_mock_provider, build_provider
+from engine import _extract_json_object, build_mock_provider, build_provider
 from sample_data import REPORT_TEXT, RULES, scripts
 
 
@@ -24,10 +24,7 @@ async def main(mock: bool) -> None:
                   '输出 JSON：{"verdict":"合格|不合格|存疑","evidence":"原文","reason":"理由"}')
         resp = await provider.ainvoke([{"role": "user", "content": prompt}])
         raw = resp.content or ""
-        try:
-            parsed = json.loads(raw[raw.find("{"):raw.rfind("}")+1])
-        except (ValueError, TypeError):
-            parsed = {}
+        parsed = _extract_json_object(raw) or {}
         results.append({"item_id": rule["id"], "verdict": parsed.get("verdict"),
                         "match_label": parsed.get("verdict") == rule["expect_verdict"], "raw": raw})
         u = resp.token_usage

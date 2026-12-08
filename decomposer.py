@@ -138,7 +138,7 @@ def validate_spec(spec: Dict[str, Any]) -> List[str]:
 
 async def decompose_rule(rule_text: str) -> Dict[str, Any]:
     """Map one natural-language rule to a validated spec (stage: decompose)."""
-    from engine import build_provider
+    from engine import _extract_json_object, build_provider
 
     provider = build_provider("decompose")
     resp = await provider.ainvoke([
@@ -146,9 +146,8 @@ async def decompose_rule(rule_text: str) -> Dict[str, Any]:
         {"role": "user", "content": f"审核规则原文：\n{rule_text}\n\n输出 JSON spec："},
     ])
     raw = resp.content or ""
-    try:
-        spec = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
-    except Exception:
+    spec = _extract_json_object(raw)
+    if spec is None:
         return {"ok": False, "raw": raw, "problems": ["拆解输出不是合法 JSON"]}
     problems = validate_spec(spec)
     return {"ok": not problems, "spec": spec, "problems": problems, "raw": raw}
